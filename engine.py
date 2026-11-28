@@ -919,8 +919,11 @@ class MuseEngine:
         return out
 
     def _wait_ws_ready(self, page: CDP, timeout: float = 15.0) -> bool:
-        """等待 muse.ai 页面完成 React hydration 且不再处于 Connecting... 状态。"""
+        """等待 muse.ai 页面完成 React hydration 且不再处于 Connecting... 状态。
+        State terakhir disimpan di self._last_ws_state supaya pesan error 502
+        bisa bilang halaman stuck di mana (loading/no-ta/hydrating/connecting)."""
         deadline = time.time() + timeout
+        self._last_ws_state = "loading"
         while time.time() < deadline:
             try:
                 st = page.js("""(function(){
@@ -934,10 +937,11 @@ class MuseEngine:
                     if (document.querySelector('textarea').disabled) return 'input-disabled';
                     return 'ready';
                 })()""")
+                self._last_ws_state = st
                 if st == "ready":
                     return True
             except Exception:
-                pass
+                self._last_ws_state = "js-error"
             time.sleep(0.1)
         return False
 
@@ -1083,7 +1087,7 @@ class MuseEngine:
         if re.search(r"log in|sign in|create an account|登录|use another account", body):
             raise MuseAuthError("会话已被 muse.ai 登出（可能被其它登录挤掉或触发风控），"
                                 "请用浏览器扩展重新导入 cookie")
-        raise MuseGenerationError("muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效")
+        raise MuseGenerationError(f"muse.ai 页面加载超时（未出现聊天输入框，最后状态: {getattr(self, '_last_ws_state', '?')}），请检查服务器网络后重试；未确认会话失效")
 
     def close_current_page(self, park: bool = False):
         """显式释放当前线程所持有的页面和隔离上下文。

@@ -83,7 +83,7 @@ _origins = [o.strip() for o in (CFG.cors_origins or "").split(",") if o.strip()]
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 app.add_middleware(CORSMiddleware,
-                   allow_origins=["*"],
+                   allow_origins=_origins if _origins else ["*"],
                    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                    allow_headers=["*"],
                    expose_headers=["*"],
@@ -386,7 +386,8 @@ def resolve_model(name: str | None, default: str = "muse-image") -> str:
 # ------------------------- 鉴权 -------------------------
 def auth(authorization: str | None = Header(default=None)):
     if not CFG.api_key:
-        return True
+        # Fail closed: api_key kosong tidak boleh berarti "terbuka lebar".
+        raise HTTPException(503, "MUSE2API_KEY belum dikonfigurasi; isi di .env lalu restart")
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "缺少 Authorization: Bearer <key>")
     parts = authorization.split(None, 1)
@@ -504,19 +505,26 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if leased_id:
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
-                    try:
-                        alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout)
-                    except Exception:
-                        break
-                    if not alt or alt["id"] == cur_id:
-                        if alt:
-                            leased_id = alt["id"]
-                        break
-                    cur_id = alt["id"]
-                    leased_id = cur_id
-                    cur_cookies = alt["cookies"]
-                    cur_exp = alt.get("cookies_exp")
-                    log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
+                    if isinstance(last_exc, MuseAuthError):
+                        # Sesi mati: cuma akun lain yang bisa nolong.
+                        try:
+                            alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout)
+                        except Exception:
+                            break
+                        if not alt or alt["id"] == cur_id:
+                            if alt:
+                                leased_id = alt["id"]
+                            break
+                        cur_id = alt["id"]
+                        leased_id = cur_id
+                        cur_cookies = alt["cookies"]
+                        cur_exp = alt.get("cookies_exp")
+                        log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
+                    else:
+                        # Error transient (page load timeout dkk): retry akun yang SAMA.
+                        if cur_id:
+                            ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
+                            leased_id = cur_id
                 elif cur_id:
                     ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
                     leased_id = cur_id
@@ -1335,13 +1343,19 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if old_id:
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
-                try:
-                    alt = lease(rotate=True, force_rotate=True, skip_ids=skip)
-                except (MuseAuthError, MuseGenerationError):
-                    raise last_exc
-                cur_acc = alt
-                if not alt or (old_id and alt["id"] == old_id):
-                    break
+                if isinstance(last_exc, MuseAuthError):
+                    try:
+                        alt = lease(rotate=True, force_rotate=True, skip_ids=skip)
+                    except (MuseAuthError, MuseGenerationError):
+                        raise last_exc
+                    cur_acc = alt
+                    if not alt or (old_id and alt["id"] == old_id):
+                        break
+                else:
+                    # Error transient: retry akun yang SAMA.
+                    cur_acc = lease(account_id=old_id) if old_id else None
+                    if not cur_acc:
+                        break
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 _bind_account_proxy(cur_acc)
