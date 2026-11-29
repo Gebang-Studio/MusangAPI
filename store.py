@@ -157,7 +157,7 @@ class Store:
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
                      record_use: bool = True) -> dict | None:
-        """选择可用账号：优先复用当前已预热的健康账号（减少切号重连耗时），每满 15 次或遇错自动轮转。
+        """选择可用账号：优先复用当前已预热的健康账号（减少切号重连耗时），遇错自动轮转。
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用的账号）。"""
         with _LOCK:
             live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
@@ -198,18 +198,30 @@ class Store:
             return acc
 
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
-        """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
+        """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。
+        Gagal beruntun (ok=False / ok=None) dihitung di keepalive_fails;
+        setelah 3x berturut-turut akun ditandai ok=False supaya admin UI
+        dan /readyz menunjukkan masalah, bukan terlihat sehat padahal
+        renewal gagal dan cookie jalan menuju kedaluwarsa."""
         with _LOCK:
             now_ts = int(time.time())
             for a in self.accounts:
                 if a["id"] == aid:
-                    if ok is not None:
-                        a["ok"] = ok
                     if ok is True:
+                        a["ok"] = True
+                        a["keepalive_fails"] = 0
                         a["last_keepalive"] = now_ts
                         # ponytail: 只信实际 Cookie 到期时间或原导入锚点，不凭检测成功虚推 48h。
                         a["expires_at"] = account_expiry(
                             a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
+                    elif ok is False:
+                        a["ok"] = False
+                        a["keepalive_fails"] = int(a.get("keepalive_fails", 0)) + 1
+                    else:  # ok is None: gagal tapi belum terkonfirmasi
+                        fails = int(a.get("keepalive_fails", 0)) + 1
+                        a["keepalive_fails"] = fails
+                        if fails >= 3:
+                            a["ok"] = False
                     if note:
                         a["note"] = note[:300]
                     a["checked_at"] = now_ts
